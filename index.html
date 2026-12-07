@@ -406,6 +406,77 @@ function agendarSalvarSetor(setor){
   timerSalvarSetor[setor.id] = setTimeout(()=>salvarSetorFirestore(setor), 1200);
   agendarAutoSyncSheets();
 }
+/* ---------------- FOTOS DOS SETORES ----------------
+   As fotos não cabem no documento do setor (limite de 1 MB do Firestore), então cada ponto/observação
+   guarda as suas num documento próprio: config/fotoSetor_<id do setor>_<chave>. No setor fica só a
+   quantidade (fotosSalvas / obsFotosSalvas), para o app saber o que buscar quando o setor é aberto. */
+const FOTOS_POR_ITEM_MAX = 4;
+function docFotoSetor(setorId, chave){ return doc(db, 'config', 'fotoSetor_' + setorId + '_' + chave); }
+function itemFotoPonto(p, prefixo){ return { obj:p, campo:'fotos', qtd:'fotosSalvas', chave:'v' + state.valvIdx + '_' + prefixo + p.numero }; }
+function itensComFotos(setor){
+  const itens = [];
+  (setor.valvulas||[]).forEach((v, vi)=>{
+    if(setor.cultura==='coco'){
+      (v.pontos||[]).forEach(p=>itens.push({ obj:p, campo:'fotos', qtd:'fotosSalvas', chave:'v'+vi+'_c'+p.numero }));
+    } else {
+      (v.pontos||[]).forEach(p=>itens.push({ obj:p, campo:'fotos', qtd:'fotosSalvas', chave:'v'+vi+'_p'+p.numero }));
+      itens.push({ obj:v, campo:'obsFotos', qtd:'obsFotosSalvas', chave:'v'+vi+'_obs' });
+      (v.pontosPragas||[]).forEach(p=>itens.push({ obj:p, campo:'fotos', qtd:'fotosSalvas', chave:'v'+vi+'_pp'+p.numero }));
+    }
+  });
+  if(setor.cultura==='coco') itens.push({ obj:setor, campo:'obsFotos', qtd:'obsFotosSalvas', chave:'obs' });
+  return itens;
+}
+/** Grava as fotos de um ponto/observação (e a quantidade no setor). */
+function salvarFotosItem(setor, it){
+  if(!setor) return;
+  const fotos = it.obj[it.campo] = it.obj[it.campo] || [];
+  while(fotos.length > 1 && JSON.stringify(fotos).length > 1000000){
+    fotos.pop();
+    showToast('A última foto não coube (limite de ~1 MB por ponto) — ela foi removida');
+  }
+  it.obj[it.qtd] = fotos.length;
+  const ref = docFotoSetor(setor.id, it.chave);
+  (fotos.length ? setDoc(ref, { fotos }) : deleteDoc(ref)).catch(e=>console.error('Falha ao salvar fotos no Firestore:', e));
+  agendarSalvarSetor(setor);
+}
+const fotosJaCarregadas = new Set();
+/** Traz do Firebase as fotos guardadas deste setor (uma vez por sessão). */
+async function carregarFotosSetor(setor){
+  if(!setor || fotosJaCarregadas.has(setor.id)) return;
+  fotosJaCarregadas.add(setor.id);
+  const faltando = itensComFotos(setor).filter(it=>(Number(it.obj[it.qtd])||0) > 0);
+  if(!faltando.length) return;
+  let mudou = false, falhou = false;
+  await Promise.all(faltando.map(async it=>{
+    try{
+      let d;
+      try{ d = await comPrazo(getDoc(docFotoSetor(setor.id, it.chave)), 15000); }
+      catch(e){ d = await getDocFromCache(docFotoSetor(setor.id, it.chave)); }
+      const salvas = d.exists() ? (d.data().fotos || []) : [];
+      const atuais = it.obj[it.campo] || [];
+      if(!salvas.length) return;
+      if(!atuais.length){ it.obj[it.campo] = salvas.slice(); mudou = true; }
+      else if(!salvas.every(f=>atuais.includes(f))){
+        // tiraram foto nova antes de as antigas chegarem: junta as duas e grava de novo
+        it.obj[it.campo] = salvas.concat(atuais.filter(f=>!salvas.includes(f))).slice(0, FOTOS_POR_ITEM_MAX);
+        salvarFotosItem(setor, it);
+        mudou = true;
+      }
+    }catch(e){ falhou = true; }
+  }));
+  if(falhou) fotosJaCarregadas.delete(setor.id);   // sem internet agora: tenta de novo quando abrir o setor outra vez
+  if(mudou && state.view==='setor' && state.setorId===setor.id) renderMantendoScroll();
+}
+/** Apaga as fotos guardadas do setor (ao excluir o setor ou ao começar uma visita nova). */
+function apagarFotosSetor(setor, filtro){
+  itensComFotos(setor).forEach(it=>{
+    if(filtro && !filtro(it)) return;
+    if((Number(it.obj[it.qtd])||0) > 0 || (it.obj[it.campo]||[]).length)
+      deleteDoc(docFotoSetor(setor.id, it.chave)).catch(()=>{});
+  });
+}
+
 let timerSalvarConfig = null;
 function agendarSalvarConfig(){
   clearTimeout(timerSalvarConfig);
@@ -418,10 +489,18 @@ function marcarPendenteSheets(sim){
 function temPendenteSheets(){
   try{ return localStorage.getItem('pendenteSheets') === '1'; }catch(e){ return false; }
 }
-function agendarAutoSyncSheets(){
+/* Cada envio leva o estado atual dos setores. Para não gastar a internet do celular no campo:
+   espera 30 s sem mudanças e faz no máximo um envio automático a cada 2 min. "Salvar e voltar"
+   e sair do app mandam logo em seguida. O Firebase continua recebendo tudo na hora. */
+const SHEETS_ESPERA_MS = 30000;
+const SHEETS_INTERVALO_MIN_MS = 120000;
+let ultimoEnvioSheets = 0, mudancasSheets = 0;
+function agendarAutoSyncSheets(logo){
   marcarPendenteSheets(true);
+  mudancasSheets++;
   clearTimeout(timerAutoSync);
-  timerAutoSync = setTimeout(()=>{ if(navigator.onLine !== false) sendToSheets(true); }, 4000);
+  const espera = logo ? 500 : Math.max(SHEETS_ESPERA_MS, ultimoEnvioSheets + SHEETS_INTERVALO_MIN_MS - Date.now());
+  timerAutoSync = setTimeout(()=>{ if(navigator.onLine !== false) sendToSheets(true); }, espera);
 }
 window.addEventListener('online', ()=>{
   if(temPendenteSheets()){ showToast('Internet de volta — enviando para a planilha…'); agendarAutoSyncSheets(); }
@@ -429,7 +508,7 @@ window.addEventListener('online', ()=>{
 
 
 /* ---------------- STATE ---------------- */
-const APP_VERSION = '3.16';
+const APP_VERSION = '3.17';
 const MODULOS = [
   { id:'irrigacao_cacau', titulo:'Monitoramento de Irrigação', sub:'Cacau', emoji:'💧', canto:'🍫', cor:'#2F4A2C', cultura:'cacau', tipo:'irrigacao' },
   { id:'irrigacao_coco', titulo:'Monitoramento de Irrigação', sub:'Coco', emoji:'💧', canto:'🥥', cor:'#1F5A78', cultura:'coco', tipo:'irrigacao' },
@@ -511,11 +590,12 @@ function temPontoTocadoCacau(setor){
  *  irrigação e de pragas de todas as válvulas, como se nada tivesse sido avaliado
  *  ainda. Usado quando a Data do setor muda — ver aviso em wireDataSetor(). */
 function iniciarNovaRodadaCacau(setor){
+  apagarFotosSetor(setor, it=>true);   // as fotos da visita anterior saem junto com os pontos
   setor.valvulas.forEach(v=>{
     v.linha1 = novaLinha();
     v.linha66 = novaLinha();
     v.pontos = Array.from({length:10}, (_,i)=>novoPonto(i+1));
-    v.obsGeral = ''; v.obsFotos = [];
+    v.obsGeral = ''; v.obsFotos = []; v.obsFotosSalvas = 0;
     v.pontosPragas = Array.from({length:20}, (_,i)=>novoPontoPraga(i+1));
   });
 }
@@ -530,7 +610,7 @@ function novoSetor(nome){
     id: uid(),
     cultura: 'cacau',
     nome: nome || '',
-    data: new Date().toISOString().slice(0,10),
+    data: hojeISO(),
     responsavel: '',
     medicaoDupla: false,
     valvulas: [novaValvula('Válvula 1'), novaValvula('Válvula 2'), novaValvula('Válvula 3')],
@@ -577,7 +657,7 @@ function novoSetorCoco(nome){
     id: uid(),
     cultura: 'coco',
     nome: nome || '',
-    data: new Date().toISOString().slice(0,10),
+    data: hojeISO(),
     responsavel: '',
     segundaLinhaLabel: 'Linha 40',
     valvulas: [novaValvulaCoco('Válvula 1'), novaValvulaCoco('Válvula 2'), novaValvulaCoco('Válvula 3')],
@@ -591,6 +671,7 @@ function temPontoTocadoCoco(setor){
 /** Começa uma rodada nova neste setor (coco): limpa pressão e os 80 pontos de cada
  *  válvula — ver iniciarNovaRodadaCacau() acima, mesma ideia. */
 function iniciarNovaRodadaCoco(setor){
+  apagarFotosSetor(setor, it=>it.chave!=='obs');   // as observações gerais do setor (e as fotos delas) continuam
   setor.valvulas.forEach(v=>{
     v.linha1 = novaLinhaCoco();
     v.linha2 = novaLinhaCoco();
@@ -679,7 +760,8 @@ function registrarHistorico(setor, tipo){
     const r = resumoSetor(setor);
     entrada = { data:setor.data, modulo:'irrigacao', avaliados:r.avaliados, problemas:r.problemas, total:r.total };
   }
-  setor.historico.push(entrada);
+  const iMesmoDia = setor.historico.findIndex(h=>h.modulo===entrada.modulo && h.data===entrada.data);
+  if(iMesmoDia >= 0) setor.historico[iMesmoDia] = entrada; else setor.historico.push(entrada);
   if(setor.historico.length>60) setor.historico = setor.historico.slice(-60);
 }
 function resumoSetor(setor){
@@ -720,6 +802,12 @@ function migrarSetoresPragas(lista){
 function migrarUmSetor(s){
   [s].forEach(s=>{
     if(!Array.isArray(s.historico)) s.historico = [];
+    // registros repetidos da mesma data (versões antigas): fica só o último de cada dia
+    if(s.historico.length){
+      const porDia = new Map();
+      s.historico.forEach(h=>porDia.set((h.modulo||'') + '|' + h.data, h));
+      if(porDia.size < s.historico.length) s.historico = [...porDia.values()];
+    }
     if(s.cultura==='coco'){
       // pontos do coco passaram a ficar por válvula (antes eram por setor)
       if(Array.isArray(s.pontos)) delete s.pontos;
@@ -801,7 +889,7 @@ document.getElementById('lightbox').addEventListener('click', e=>{ if(e.target.i
 function photoSectionHTML(fotos, role){
   return `
   <div class="photo-section" data-photo-role="${role}">
-    <button type="button" class="photo-add-btn" data-role="photo-add">📷 Adicionar foto (${fotos.length})</button>
+    <button type="button" class="photo-add-btn" data-role="photo-add">📷 Adicionar foto (${fotos.length}/${FOTOS_POR_ITEM_MAX})</button>
     <input type="file" data-role="photo-input" accept="image/*" capture="environment" multiple>
     <div class="photo-thumbs">
       ${fotos.map((f,i)=>`<div class="photo-thumb" data-idx="${i}"><img src="${f}"><button type="button" class="rm" data-role="photo-rm">✕</button></div>`).join('')}
@@ -819,7 +907,8 @@ function wirePhotoSection(container, fotosArrRef, onChange){
     if(files.length===0) return;
     showToast('Processando foto...');
     for(const f of files){
-      try{ const dataUrl = await compressImage(f); fotosArrRef.push(dataUrl); }catch(err){}
+      if(fotosArrRef.length >= FOTOS_POR_ITEM_MAX){ showToast(`No máximo ${FOTOS_POR_ITEM_MAX} fotos por ponto/observação`); break; }
+      try{ const dataUrl = await compressImage(f, 1000, 0.6); fotosArrRef.push(dataUrl); }catch(err){}
     }
     input.value='';
     onChange();
@@ -846,6 +935,28 @@ function csvEsc(v){
   return v;
 }
 function tipoLabel(map, key){ return map[key] || key; }
+/** Número com vírgula decimal, para o Excel em português abrir certo (senão "1.2" vira data). */
+function numBR(v){
+  if(v===undefined || v===null || v==='') return '';
+  const t = String(v).trim();
+  return /^-?\d+(\.\d+)?$/.test(t) ? t.replace('.', ',') : t;
+}
+/** Vazão em L/h a partir do volume coletado (mL) e do tempo (min). */
+function vazaoLhCSV(vz){
+  if(!vz || typeof vz !== 'object') return numBR(vz);
+  const c = calcVazao(vz);
+  return c.lh !== null ? numBR(c.lh.toFixed(2)) : '';
+}
+/** Data e hora locais para o nome do arquivo (AAAAMMDDHHMM). */
+function carimboArquivo(){
+  const d = new Date();
+  return isoLocal(d).replace(/-/g,'') + String(d.getHours()).padStart(2,'0') + String(d.getMinutes()).padStart(2,'0');
+}
+/** Quantidade de fotos de um ponto/observação, mesmo antes de elas serem carregadas do Firebase. */
+function qtdFotos(obj, campo, campoQtd){
+  const n = (obj && Array.isArray(obj[campo])) ? obj[campo].length : 0;
+  return n || Number(obj && obj[campoQtd]) || 0;
+}
 const CORTE_LABELS = {objeto_cortante:'Objeto cortante', outros:'Outros'};
 const FURO_LABELS = {roseta:'Roseta', objeto_pontiagudo:'Objeto pontiagudo', roedores:'Roedores', outro:'Outros'};
 const ENTUP_LABELS = {particulas:'Partículas', materia_organica:'Matéria orgânica', precipitados:'Precipitados', outros:'Outros materiais'};
@@ -855,8 +966,8 @@ const ESTAGIO_LABELS = {0:'0 - Neonata', 1:'1', 2:'2', 3:'3', 4:'4', 5:'5 - Adul
 
 function exportCSVCacau(lista){
   const cols = ['Setor','Aferição_Dupla','Data','Responsavel','Valvula',
-    'Pressao_L1_Inicial','Vazao_L1_Inicial','Pressao_L1_Final','Vazao_L1_Final',
-    'Pressao_L66_Inicial','Vazao_L66_Inicial','Pressao_L66_Final','Vazao_L66_Final',
+    'Pressao_L1_Inicial','Vazao_L1_Inicial_Lh','Pressao_L1_Final','Vazao_L1_Final_Lh',
+    'Pressao_L66_Inicial','Vazao_L66_Inicial_Lh','Pressao_L66_Final','Vazao_L66_Final_Lh',
     'Ponto','Ponto_Avaliado','Gotejos_Entupidos(0-4)','Gotejos_Defeituosos(0-4)',
     'Mangueira_Cortada','Tipo_Corte','Detalhe_Corte','Qtd_Cortes',
     'Furo_Mangueira','Tipo_Furo','Detalhe_Furo','Qtd_Furos',
@@ -867,17 +978,17 @@ function exportCSVCacau(lista){
       v.pontos.forEach(p=>{
         rows.push([
           s.nome, s.medicaoDupla?'Sim':'Nao', s.data, s.responsavel, v.label,
-          v.linha1.pressaoInicial, v.linha1.vazaoInicial, v.linha1.pressaoFinal, v.linha1.vazaoFinal,
-          v.linha66.pressaoInicial, v.linha66.vazaoInicial, v.linha66.pressaoFinal, v.linha66.vazaoFinal,
+          numBR(v.linha1.pressaoInicial), vazaoLhCSV(v.linha1.vazaoInicial), numBR(v.linha1.pressaoFinal), vazaoLhCSV(v.linha1.vazaoFinal),
+          numBR(v.linha66.pressaoInicial), vazaoLhCSV(v.linha66.vazaoInicial), numBR(v.linha66.pressaoFinal), vazaoLhCSV(v.linha66.vazaoFinal),
           p.numero, p.tocado?'Sim':'Nao', p.gotejosEntupidos, p.gotejosDefeituosos,
           p.corte?'Sim':'Nao', p.corte?tipoLabel(CORTE_LABELS,p.corteTipo):'', p.corte&&p.corteTipo==='outros'?p.corteOutrosDetalhe:'', p.corte?p.qtdCortes:0,
           p.furo?'Sim':'Nao', p.furo?tipoLabel(FURO_LABELS,p.furoTipo):'', p.furo&&p.furoTipo==='outro'?p.furoOutroDetalhe:'', p.furo?p.qtdFuros:0,
-          p.fotos.length, p.obs, v.obsGeral, v.obsFotos.length
+          qtdFotos(p,'fotos','fotosSalvas'), p.obs, v.obsGeral, qtdFotos(v,'obsFotos','obsFotosSalvas')
         ].map(csvEsc).join(';'));
       });
     });
   });
-  const stamp = new Date().toISOString().slice(0,16).replace(/[-T:]/g,'');
+  const stamp = carimboArquivo();
   download(`monitoramento-cacau_${stamp}.csv`, '\uFEFF'+rows.join('\n'), 'text/csv;charset=utf-8');
 }
 function exportCSVCoco(lista){
@@ -895,8 +1006,8 @@ function exportCSVCoco(lista){
     s.valvulas.forEach(v=>{
       rows.push([
         s.nome, s.segundaLinhaLabel, s.data, s.responsavel, v.label,
-        v.linha1.pressaoInicio, v.linha1.pressaoFinal,
-        v.linha2.pressaoInicio, v.linha2.pressaoFinal,
+        numBR(v.linha1.pressaoInicio), numBR(v.linha1.pressaoFinal),
+        numBR(v.linha2.pressaoInicio), numBR(v.linha2.pressaoFinal),
         '(pressões da válvula — ver pontos abaixo p/ inspeção)','','','','','','','','','','','','','','','','',''
       ].map(csvEsc).join(';'));
       v.pontos.forEach(p=>{
@@ -908,12 +1019,12 @@ function exportCSVCoco(lista){
           p.microDefeito?'Sim':'Nao', p.microDefeito?p.tipoProblemaDefeito:'',
           p.corte?'Sim':'Nao', p.corte?tipoLabel(CORTE_COCO_LABELS,p.causaCorte):'', p.corte&&p.causaCorte==='outras'?p.causaCorteDetalhe:'',
           p.vazamentoMicrotubo?'Sim':'Nao', p.alturaEstacaInadequada?'Sim':'Nao', p.anguloEstacaInadequada?'Sim':'Nao', p.distanciaInadequada?'Sim':'Nao',
-          p.fotos.length, p.obs, s.obsGeral, s.obsFotos.length
+          qtdFotos(p,'fotos','fotosSalvas'), p.obs, s.obsGeral, qtdFotos(s,'obsFotos','obsFotosSalvas')
         ].map(csvEsc).join(';'));
       });
     });
   });
-  const stamp = new Date().toISOString().slice(0,16).replace(/[-T:]/g,'');
+  const stamp = carimboArquivo();
   download(`monitoramento-coco_${stamp}.csv`, '\uFEFF'+rows.join('\n'), 'text/csv;charset=utf-8');
 }
 function exportCSV(){
@@ -922,7 +1033,7 @@ function exportCSV(){
   if(cacauList.length===0 && cocoList.length===0){ showToast('Nenhum setor cadastrado ainda'); return; }
   if(cacauList.length){ exportCSVCacau(cacauList); exportCSVPragas(cacauList); }
   if(cocoList.length) exportCSVCoco(cocoList);
-  showToast('Planilha(s) CSV exportada(s) (fotos não incluídas — use o backup JSON)');
+  showToast('Planilha(s) CSV exportada(s) — as fotos não vão no CSV');
 }
 function exportCSVPragas(lista){
   const cols = ['Setor','Data','Responsavel','Valvula','Ponto','Ponto_Avaliado','Praga','Nivel','Estagio_Lagarta','Qtd_Fotos','Obs_Ponto'];
@@ -933,7 +1044,7 @@ function exportCSVPragas(lista){
         if(!p.tocado) return;
         const ativas = state.pragasTipos.filter(pt=>p.presencas[pt.id] && p.presencas[pt.id].ativo);
         if(ativas.length===0){
-          rows.push([s.nome, s.data, s.responsavel, v.label, p.numero, 'Sim', '(nenhuma)', '—', '', p.fotos.length, p.obs].map(csvEsc).join(';'));
+          rows.push([s.nome, s.data, s.responsavel, v.label, p.numero, 'Sim', '(nenhuma)', '—', '', qtdFotos(p,'fotos','fotosSalvas'), p.obs].map(csvEsc).join(';'));
         } else {
           ativas.forEach(pt=>{
             const pr = p.presencas[pt.id];
@@ -944,7 +1055,7 @@ function exportCSVPragas(lista){
                 s.nome, s.data, s.responsavel, v.label, p.numero, 'Sim', pt.nome,
                 NIVEL_LABELS[pr.nivel]||pr.nivel,
                 est!==null?ESTAGIO_LABELS[est]:'',
-                p.fotos.length, p.obs
+                qtdFotos(p,'fotos','fotosSalvas'), p.obs
               ].map(csvEsc).join(';'));
             });
           });
@@ -952,7 +1063,7 @@ function exportCSVPragas(lista){
       });
     });
   });
-  const stamp = new Date().toISOString().slice(0,16).replace(/[-T:]/g,'');
+  const stamp = carimboArquivo();
   download(`monitoramento-cacau-pragas_${stamp}.csv`, '\uFEFF'+rows.join('\n'), 'text/csv;charset=utf-8');
 }
 
@@ -968,7 +1079,7 @@ function buildRowsCacau(lista){
           Gotejos_Entupidos:p.gotejosEntupidos, Gotejos_Defeituosos:p.gotejosDefeituosos,
           Mangueira_Cortada:p.corte?'Sim':'Nao', Tipo_Corte:p.corte?tipoLabel(CORTE_LABELS,p.corteTipo):'', Detalhe_Corte:p.corte&&p.corteTipo==='outros'?p.corteOutrosDetalhe:'', Qtd_Cortes:p.corte?p.qtdCortes:0,
           Furo_Mangueira:p.furo?'Sim':'Nao', Tipo_Furo:p.furo?tipoLabel(FURO_LABELS,p.furoTipo):'', Detalhe_Furo:p.furo&&p.furoTipo==='outro'?p.furoOutroDetalhe:'', Qtd_Furos:p.furo?p.qtdFuros:0,
-          Qtd_Fotos_Ponto:p.fotos.length, Obs_Ponto:p.obs, Obs_Geral_Valvula:v.obsGeral, Qtd_Fotos_ObsGeral:v.obsFotos.length
+          Qtd_Fotos_Ponto:qtdFotos(p,'fotos','fotosSalvas'), Obs_Ponto:p.obs, Obs_Geral_Valvula:v.obsGeral, Qtd_Fotos_ObsGeral:qtdFotos(v,'obsFotos','obsFotosSalvas')
         });
       });
     });
@@ -981,8 +1092,8 @@ function buildValvulasCacau(lista){
     s.valvulas.forEach(v=>{
       rows.push({
         Setor:s.nome, Aferição_Dupla:s.medicaoDupla?'Sim':'Nao', Data:s.data, Responsavel:s.responsavel, Valvula:v.label,
-        Pressao_L1_Inicial:v.linha1.pressaoInicial, Vazao_L1_Inicial:v.linha1.vazaoInicial, Pressao_L1_Final:v.linha1.pressaoFinal, Vazao_L1_Final:v.linha1.vazaoFinal,
-        Pressao_L66_Inicial:v.linha66.pressaoInicial, Vazao_L66_Inicial:v.linha66.vazaoInicial, Pressao_L66_Final:v.linha66.pressaoFinal, Vazao_L66_Final:v.linha66.vazaoFinal
+        Pressao_L1_Inicial:v.linha1.pressaoInicial, Vazao_L1_Inicial:vazaoLh(v.linha1.vazaoInicial), Pressao_L1_Final:v.linha1.pressaoFinal, Vazao_L1_Final:vazaoLh(v.linha1.vazaoFinal),
+        Pressao_L66_Inicial:v.linha66.pressaoInicial, Vazao_L66_Inicial:vazaoLh(v.linha66.vazaoInicial), Pressao_L66_Final:v.linha66.pressaoFinal, Vazao_L66_Final:vazaoLh(v.linha66.vazaoFinal)
       });
     });
   });
@@ -1003,7 +1114,7 @@ function buildRowsCoco(lista){
           Altura_Estaca_Inadequada:p.alturaEstacaInadequada?'Sim':'Nao',
           Angulo_Estaca_Inadequada:p.anguloEstacaInadequada?'Sim':'Nao',
           Distancia_Inadequada:p.distanciaInadequada?'Sim':'Nao',
-          Qtd_Fotos_Ponto:p.fotos.length, Obs_Ponto:p.obs, Obs_Geral_Setor:s.obsGeral, Qtd_Fotos_ObsGeral:s.obsFotos.length
+          Qtd_Fotos_Ponto:qtdFotos(p,'fotos','fotosSalvas'), Obs_Ponto:p.obs, Obs_Geral_Setor:s.obsGeral, Qtd_Fotos_ObsGeral:qtdFotos(s,'obsFotos','obsFotosSalvas')
         });
       });
     });
@@ -1031,7 +1142,7 @@ function buildRowsPragas(lista){
         if(!p.tocado) return;
         const ativas = state.pragasTipos.filter(pt=>p.presencas[pt.id] && p.presencas[pt.id].ativo);
         if(ativas.length===0){
-          rows.push({ Setor:s.nome, Data:s.data, Responsavel:s.responsavel, Valvula:v.label, Ponto:p.numero, Ponto_Avaliado:'Sim', Praga:'(nenhuma)', Nivel:'—', Estagio_Lagarta:'', Qtd_Fotos:p.fotos.length, Obs_Ponto:p.obs });
+          rows.push({ Setor:s.nome, Data:s.data, Responsavel:s.responsavel, Valvula:v.label, Ponto:p.numero, Ponto_Avaliado:'Sim', Praga:'(nenhuma)', Nivel:'—', Estagio_Lagarta:'', Qtd_Fotos:qtdFotos(p,'fotos','fotosSalvas'), Obs_Ponto:p.obs });
         } else {
           ativas.forEach(pt=>{
             const pr = p.presencas[pt.id];
@@ -1042,7 +1153,7 @@ function buildRowsPragas(lista){
                 Setor:s.nome, Data:s.data, Responsavel:s.responsavel, Valvula:v.label, Ponto:p.numero, Ponto_Avaliado:'Sim', Praga:pt.nome,
                 Nivel: NIVEL_LABELS[pr.nivel]||pr.nivel,
                 Estagio_Lagarta: est!==null?ESTAGIO_LABELS[est]:'',
-                Qtd_Fotos:p.fotos.length, Obs_Ponto:p.obs
+                Qtd_Fotos:qtdFotos(p,'fotos','fotosSalvas'), Obs_Ponto:p.obs
               });
             });
           });
@@ -1051,6 +1162,31 @@ function buildRowsPragas(lista){
     });
   });
   return rows;
+}
+/* A planilha (Code.gs 4.2) guarda pontos e válvulas de cada SETOR pelo nome, um registro de cada vez.
+   Com vários registros do mesmo setor no app (um por visita), ela regravava tudo a cada envio e as
+   linhas se repetiam (6.421 linhas repetidas nas válvulas e 2.109 nas pragas). Agora vai para a
+   planilha só o registro mais recente de cada setor: a data mais recente e, se houver dois no mesmo
+   dia, o que tiver mais pontos avaliados. As visitas anteriores já estão na planilha e continuam lá.
+   Setor sem nome não vai. */
+function pontosAvaliadosRegistro(s){
+  return s.cultura==='coco' ? resumoSetor(s).avaliados : resumoSetor(s).avaliados + resumoPragasSetor(s).avaliadas;
+}
+function registrosParaPlanilha(lista){
+  const porNome = new Map();
+  lista.forEach(s=>{
+    if(!(s.nome||'').trim()) return;
+    const atual = porNome.get(s.nome);
+    if(!atual || (s.data||'') > (atual.data||'') ||
+       ((s.data||'') === (atual.data||'') && pontosAvaliadosRegistro(s) > pontosAvaliadosRegistro(atual))) porNome.set(s.nome, s);
+  });
+  return [...porNome.values()];
+}
+/** Vazão em L/h (número) a partir do volume coletado (mL) e do tempo (min). */
+function vazaoLh(vz){
+  if(!vz || typeof vz !== 'object') return (vz===undefined || vz===null) ? '' : vz;
+  const c = calcVazao(vz);
+  return c.lh !== null ? Math.round(c.lh * 100) / 100 : '';
 }
 function buildHistoricoRows(lista, modulo){
   const rows=[];
@@ -1061,26 +1197,46 @@ function buildHistoricoRows(lista, modulo){
   });
   return rows;
 }
+let enviandoSheets = false, enviarSheetsDeNovo = false;
+/** Envia para o Sheets, sem deixar dois envios acontecerem ao mesmo tempo. */
 async function sendToSheets(silencioso){
+  if(enviandoSheets){
+    enviarSheetsDeNovo = true;
+    if(!silencioso) showToast('Já está enviando — mando de novo logo em seguida');
+    return;
+  }
+  enviandoSheets = true;
+  try{ await enviarSheetsAgora(silencioso); }
+  finally{
+    enviandoSheets = false;
+    ultimoEnvioSheets = Date.now();
+    if(enviarSheetsDeNovo){ enviarSheetsDeNovo = false; agendarAutoSyncSheets(); }
+  }
+}
+async function enviarSheetsAgora(silencioso){
+  const versaoEnviada = mudancasSheets;
   if(!state.webAppUrl){ if(!silencioso) showToast('Configure a URL do Google Sheets primeiro'); return; }
   const cacauList = state.setores.filter(s=>s.cultura!=='coco');
   const cocoList = state.setores.filter(s=>s.cultura==='coco');
   const temFerti = state.ferti && (Object.keys(state.ferti.semanas).length || state.ferti.verificacoes.length || state.ferti.caixas.some(c=>c.ultimaLimpeza));
   if(cacauList.length===0 && cocoList.length===0 && !temFerti){ if(!silencioso) showToast('Nenhum setor cadastrado ainda'); return; }
+  const cacauPlan = registrosParaPlanilha(cacauList), cocoPlan = registrosParaPlanilha(cocoList);
+  const comNome = l=>l.filter(x=>(x.nome||'').trim());
   const payload = {
-    cacauPontos: buildRowsCacau(cacauList),
-    cacauValvulas: buildValvulasCacau(cacauList),
-    cacauPragas: buildRowsPragas(cacauList),
-    cocoPontos: buildRowsCoco(cocoList),
-    cocoValvulas: buildValvulasCoco(cocoList),
+    // pontos não avaliados a planilha já descartava: não precisam viajar (o envio cai de ~1,5 MB para poucos KB)
+    cacauPontos: buildRowsCacau(cacauPlan).filter(r=>r.Ponto_Avaliado==='Sim'),
+    cacauValvulas: buildValvulasCacau(cacauPlan),
+    cacauPragas: buildRowsPragas(cacauPlan),
+    cocoPontos: buildRowsCoco(cocoPlan).filter(r=>r.Ponto_Avaliado==='Sim'),
+    cocoValvulas: buildValvulasCoco(cocoPlan),
     aplicacoesCacau: (state.aplicacoesCacau||[]).map(a=>({
       Id: a.id, Setor: a.setor, Data: a.data,
       Produto1: a.produtos[0]||'', Produto2: a.produtos[1]||'', Produto3: a.produtos[2]||'', Produto4: a.produtos[3]||'',
       Observacao: a.observacao||''
     })),
-    cacauIrrigacaoHistorico: buildHistoricoRows(cacauList, 'irrigacao'),
-    cacauPragasHistorico: buildHistoricoRows(cacauList, 'pragas'),
-    cocoIrrigacaoHistorico: buildHistoricoRows(cocoList, 'irrigacao'),
+    cacauIrrigacaoHistorico: buildHistoricoRows(comNome(cacauList), 'irrigacao'),
+    cacauPragasHistorico: buildHistoricoRows(comNome(cacauList), 'pragas'),
+    cocoIrrigacaoHistorico: buildHistoricoRows(comNome(cocoList), 'irrigacao'),
     fertiPreparos: state.ferti ? buildFertiPreparos() : [],
     fertiLimpezas: state.ferti ? buildFertiLimpezas() : [],
     fertiFiltros: state.ferti ? buildFertiFiltros() : []
@@ -1096,7 +1252,7 @@ async function sendToSheets(silencioso){
     let json = null;
     try{ json = JSON.parse(text); }catch(e){}
     if(json && json.ok){
-      marcarPendenteSheets(false);
+      if(mudancasSheets === versaoEnviada) marcarPendenteSheets(false);   // se algo mudou durante o envio, continua pendente
       showToast('✓ Sincronizado com o Google Sheets');
     } else if(json && json.ok===false){
       if(silencioso) showToast('Erro ao sincronizar com o Sheets (toque em "Testar link" para detalhes)');
@@ -1211,8 +1367,49 @@ function renderHeader(){
     const m = getModulo(state.modulo) || MODULOS[0];
     row.innerHTML = `<button class="back-link" id="btnBack">← ${m.titulo.replace('Monitoramento de ','')}</button>`;
     sub.innerHTML = `<strong style="color:#fff;font-family:var(--font-body);font-size:0.95rem;">${m.emoji} ${setor.nome || 'Novo setor'}</strong>`;
-    document.getElementById('btnBack').onclick = ()=>{ state.view='modulo-list'; render(); };
+    document.getElementById('btnBack').onclick = sairDoSetor;
   }
+}
+/** Nada preenchido neste setor (nenhum ponto, pressão, vazão, observação ou foto)? */
+function setorVazio(s){
+  const vazio = x=>x===undefined || x===null || String(x).trim()==='';
+  const semFotos = (o, campo, qtd)=>!(o[campo]||[]).length && !Number(o[qtd]);
+  if(s.cultura==='coco'){
+    return resumoSetor(s).avaliados===0 && vazio(s.obsGeral) && semFotos(s,'obsFotos','obsFotosSalvas') &&
+      (s.valvulas||[]).every(v=>['linha1','linha2'].every(g=>{ const l = v[g]||{}; return vazio(l.pressaoInicio) && vazio(l.pressaoFinal); }));
+  }
+  return resumoSetor(s).avaliados===0 && resumoPragasSetor(s).avaliadas===0 &&
+    (s.valvulas||[]).every(v=>vazio(v.obsGeral) && semFotos(v,'obsFotos','obsFotosSalvas') &&
+      ['linha1','linha66'].every(g=>{
+        const l = v[g]||{};
+        return vazio(l.pressaoInicial) && vazio(l.pressaoFinal) &&
+          ['vazaoInicial','vazaoFinal'].every(c=>{ const z = l[c]; return (z && typeof z==='object') ? (vazio(z.volumeMl) && vazio(z.minutos)) : vazio(z); });
+      }));
+}
+/** Volta para a lista. Um setor novo que ficou sem nome e sem nada preenchido é descartado
+    (eram esses que apareciam como "(sem nome)" na lista). */
+function sairDoSetor(){
+  const s = getSetor(state.setorId);
+  if(s && !(s.nome||'').trim() && setorVazio(s)){
+    clearTimeout(timerSalvarSetor[s.id]);
+    state.setores = state.setores.filter(x=>x.id!==s.id);
+    excluirSetorFirestore(s.id);
+    showToast('Setor sem nome e sem dados foi descartado');
+  }
+  state.view='modulo-list'; render();
+}
+/** Outro registro do mesmo setor (mesmo nome) com a mesma data? */
+function outroRegistroMesmoDia(setor){
+  const nome = (setor.nome||'').trim().toLowerCase();
+  if(!nome) return null;
+  return state.setores.find(x=>x.id!==setor.id && x.cultura===setor.cultura && (x.nome||'').trim().toLowerCase()===nome && x.data===setor.data) || null;
+}
+function confirmarRegistroDuplicado(setor){
+  const dup = outroRegistroMesmoDia(setor);
+  if(!dup) return true;
+  return confirm(`Já existe outro registro de ${setor.nome} com a data ${fmtBR(setor.data)}.\n\n`+
+    `Para a planilha vai só um deles (o que tiver mais pontos avaliados). O ideal é usar um registro só por visita.\n\n`+
+    `Salvar este mesmo assim?`);
 }
 function openMenu(){
   const choice = confirm('Exportar planilha CSV (para Excel)?\n\nOK = Exportar CSV\nCancelar = Testar/configurar o link do Google Sheets');
@@ -1278,7 +1475,7 @@ function renderHome(){
 
 /* ---------------- APLICAÇÕES (DATA + PRODUTO POR SETOR) ---------------- */
 function novaAplicacao(){
-  return { id: uid(), setor:'', data: new Date().toISOString().slice(0,10), produtos:[], observacao:'' };
+  return { id: uid(), setor:'', data: hojeISO(), produtos:[], observacao:'' };
 }
 function setoresCacauConhecidos(){
   return [...new Set(state.setores.filter(s=>s.cultura==='cacau').map(s=>s.nome).filter(Boolean))].sort();
@@ -1469,7 +1666,7 @@ function renderModuloList(){
   let html = `
     <div class="stat-row">
       <div class="stat"><div class="num">${todos.length}</div><div class="lbl">Setores</div></div>
-      <div class="stat"><div class="num">${totAval}</div><div class="lbl">${m.tipo==='pragas'?'Válvulas com registro':'Pontos avaliados'}</div></div>
+      <div class="stat"><div class="num">${totAval}</div><div class="lbl">Pontos avaliados</div></div>
       <div class="stat"><div class="num" style="color:${totProb>0?'var(--danger)':'var(--ok)'}">${totProb}</div><div class="lbl">${m.tipo==='pragas'?'Ocorrências (insetos)':'Com ocorrência'}</div></div>
     </div>
     <button class="btn-primary" id="btnNovoSetorMod" style="background:${m.cor};">${m.canto} + Novo setor de ${m.sub}</button>
@@ -1499,7 +1696,7 @@ function renderModuloList(){
         <div class="setor-row" data-id="${s.id}">
           <div class="info">
             <h3>${s.nome || '(sem nome)'}</h3>
-            <div class="meta">${s.data} · ${r.avaliados}/${r.total} ${m.tipo==='pragas'?'válvulas com registro':'pontos aferidos'}</div>
+            <div class="meta">${s.data} · ${r.avaliados}/${r.total} ${m.tipo==='pragas'?'pontos avaliados':'pontos aferidos'}</div>
             <div style="margin-top:6px;display:flex;gap:6px;flex-wrap:wrap;">${badge}${duplaBadge}</div>
           </div>
           <div style="display:flex;flex-direction:column;gap:6px;">
@@ -1541,6 +1738,8 @@ function renderModuloList(){
       await garantirConfigAgora();
       if(!confirmarSenhaExclusao()) return;
       if(confirm('Excluir este setor e todos os dados aferidos nele?')){
+        const setorExcluido = getSetor(id);
+        if(setorExcluido) apagarFotosSetor(setorExcluido);
         state.setores = state.setores.filter(s=>s.id!==id);
         excluirSetorFirestore(id);
         render();
@@ -1592,13 +1791,13 @@ function renderHistorico(){
     html += `
     <div class="section-title">${tipo==='pragas'?'Ocorrências de pragas por data (soma das válvulas)':'Pontos com ocorrência por data'}<div class="rule"></div></div>
     <div class="card">${barChartSVG(hist.map(hh=>({label:hh.data, value:hh.problemas})), {color:'#A6362B', maxTotal: total})}</div>
-    <div class="section-title">${tipo==='pragas'?'Válvulas com registro por data':'Pontos avaliados por data'}<div class="rule"></div></div>
+    <div class="section-title">Pontos avaliados por data<div class="rule"></div></div>
     <div class="card">${barChartSVG(hist.map(hh=>({label:hh.data, value:hh.avaliados})), {color:'#3E7C42', maxTotal: total})}</div>
     <div class="section-title">Registros<div class="rule"></div></div>
     <div class="card">
       ${hist.slice().reverse().map(hh=>`
         <div class="row-item">
-          <div class="lbl">${hh.data}<span class="sub">${hh.avaliados}/${hh.total} ${tipo==='pragas'?'válvulas':'avaliados'}</span></div>
+          <div class="lbl">${hh.data}<span class="sub">${hh.avaliados}/${hh.total} avaliados</span></div>
           <div style="font-weight:800;color:${hh.problemas>0?'var(--danger)':'var(--ok)'};font-family:var(--font-mono);">${hh.problemas}</div>
         </div>`).join('')}
     </div>`;
@@ -1682,17 +1881,22 @@ function renderSetor(){
       });
     });
     document.getElementById('fObsGeral').addEventListener('input', e=>{ v.obsGeral = e.target.value; });
-    wirePhotoSection(document.getElementById('obsGeralCard'), v.obsFotos, ()=>render());
+    const itObs = { obj:v, campo:'obsFotos', qtd:'obsFotosSalvas', chave:'v' + state.valvIdx + '_obs' };
+    wirePhotoSection(document.getElementById('obsGeralCard'), v.obsFotos, ()=>{ salvarFotosItem(setor, itObs); render(); });
     wirePontoEvents(v);
   }
 
+  carregarFotosSetor(setor);
   document.getElementById('btnSalvarVoltar').onclick = ()=>{
     if(!setor.nome.trim()){
       if(!confirm('Este setor está sem nome/identificação. Salvar mesmo assim?')) return;
     }
+    if(!confirmarRegistroDuplicado(setor)) return;
     registrarHistorico(setor, aba);
+    agendarSalvarSetor(setor);
+    agendarAutoSyncSheets(true);
     showToast('Dados salvos');
-    state.view='modulo-list'; render();
+    sairDoSetor();
   };
 }
 function atualizarVazaoCalc(inp){
@@ -1929,7 +2133,8 @@ function wirePontoEventsPraga(v, onlyN){
       p.obs = e.target.value; p.tocado = p.tocado || e.target.value.trim().length>0;
     });
 
-    wirePhotoSection(card, p.fotos, ()=>{ p.tocado=true; refreshPontoCardPraga(v,p); });
+    const itFoto = itemFotoPonto(p, 'pp'), setorFoto = getSetor(state.setorId);
+    wirePhotoSection(card, p.fotos, ()=>{ p.tocado=true; salvarFotosItem(setorFoto, itFoto); refreshPontoCardPraga(v,p); });
   });
 }
 function wirePragasManager(){
@@ -2151,7 +2356,8 @@ function wirePontoEvents(v, onlyN){
       p.obs = e.target.value; p.tocado = p.tocado || e.target.value.trim().length>0;
     });
 
-    wirePhotoSection(card, p.fotos, ()=>{ p.tocado=true; refreshPontoCard(v,p); });
+    const itFoto = itemFotoPonto(p, 'p'), setorFoto = getSetor(state.setorId);
+    wirePhotoSection(card, p.fotos, ()=>{ p.tocado=true; salvarFotosItem(setorFoto, itFoto); refreshPontoCard(v,p); });
   });
 }
 
@@ -2247,17 +2453,24 @@ function renderSetorCoco(){
   });
 
   document.getElementById('fObsGeral').addEventListener('input', e=>{ setor.obsGeral = e.target.value; });
-  wirePhotoSection(document.getElementById('obsGeralCard'), setor.obsFotos, ()=>render());
+  wirePhotoSection(document.getElementById('obsGeralCard'), setor.obsFotos, ()=>{
+    salvarFotosItem(setor, { obj:setor, campo:'obsFotos', qtd:'obsFotosSalvas', chave:'obs' });
+    render();
+  });
 
   wirePontoEventsCoco(v);
+  carregarFotosSetor(setor);
 
   document.getElementById('btnSalvarVoltar').onclick = ()=>{
     if(!setor.nome.trim()){
       if(!confirm('Este setor está sem nome/identificação. Salvar mesmo assim?')) return;
     }
+    if(!confirmarRegistroDuplicado(setor)) return;
     registrarHistorico(setor, 'irrigacao');
+    agendarSalvarSetor(setor);
+    agendarAutoSyncSheets(true);
     showToast('Dados salvos');
-    state.view='modulo-list'; render();
+    sairDoSetor();
   };
 }
 function filtroCocoFn(){
@@ -2408,7 +2621,8 @@ function wirePontoEventsCoco(v, onlyN){
       p.obs = e.target.value; p.tocado = p.tocado || e.target.value.trim().length>0;
     });
 
-    wirePhotoSection(card, p.fotos, ()=>{ p.tocado=true; refreshPontoCardCoco(v,p); });
+    const itFoto = itemFotoPonto(p, 'c'), setorFoto = getSetor(state.setorId);
+    wirePhotoSection(card, p.fotos, ()=>{ p.tocado=true; salvarFotosItem(setorFoto, itFoto); refreshPontoCardCoco(v,p); });
   });
 }
 
@@ -3411,6 +3625,8 @@ async function garantirConfigAgora(){
 window.addEventListener('online', ()=>{ if(!state.configCarregadoOk) tentarReconectar(true); });
 document.addEventListener('visibilitychange', ()=>{
   if(document.visibilityState==='visible' && !state.configCarregadoOk) tentarReconectar(true);
+  // saindo do app com alteração ainda não enviada: tenta mandar já
+  if(document.visibilityState==='hidden' && temPendenteSheets() && navigator.onLine !== false){ clearTimeout(timerAutoSync); sendToSheets(true); }
 });
 
 /* ---------------- CARGA INICIAL DO FIRESTORE ---------------- */
